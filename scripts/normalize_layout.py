@@ -2,14 +2,10 @@
 """
 Normalize an extracted archive to the canonical folder layout and remove duplicates.
 
-Root cause this addresses: earlier releases used two different slug rules
-(some kept '-' and collapsed '_', others replaced every non-alphanumeric char
-with '_'), so the same course package could be written to two sibling folders
-across re-runs (e.g. ``01_product_basics_-_banking_products`` and
-``01_product_basics___banking_products``).
-
 Canonical slug (used by every script):
     lowercase -> collapse any run of [^a-z0-9] into a single '_' -> strip '_'
+
+Symlinks created by shared_store.py are never followed, merged or deleted.
 
 Usage:
     python3 normalize_layout.py --archive <dir> --manifest <learning_plan_manifest.json>
@@ -31,7 +27,9 @@ def slugify(name):
 def merge_tree(src, dst):
     """Recursively move files from src into dst, overwriting older copies."""
     moved = 0
-    for root, _dirs, files in os.walk(src):
+    for root, dirs, files in os.walk(src):
+        # never descend into symlinked subdirectories (they are shared-module links)
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
         rel = os.path.relpath(root, src)
         target_dir = dst if rel == '.' else os.path.join(dst, rel)
         os.makedirs(target_dir, exist_ok=True)
@@ -56,7 +54,9 @@ def normalize(archive, manifest_path, verbose=True):
 
         prefix = f"{idx+1:02d}_"
         cands = [d for d in os.listdir(archive)
-                 if d.startswith(prefix) and os.path.isdir(os.path.join(archive, d))]
+                 if d.startswith(prefix)
+                 and os.path.isdir(os.path.join(archive, d))
+                 and not os.path.islink(os.path.join(archive, d))]
         if not cands:
             continue
 
@@ -93,6 +93,9 @@ def normalize(archive, manifest_path, verbose=True):
             for sub in list(os.listdir(canon_path)):
                 sp = os.path.join(canon_path, sub)
                 if not os.path.isdir(sp) or not sub.startswith(pprefix):
+                    continue
+                if os.path.islink(sp):
+                    # shared-module link: intentionally points at ../shared, leave it alone
                     continue
                 if sp == canon_pkg_path:
                     continue
