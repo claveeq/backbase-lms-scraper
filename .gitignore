@@ -1,0 +1,17 @@
+# Local session configuration & credentials
+config.json
+
+# Python runtime artifacts
+__pycache__/
+*.pyc
+
+# Extracted courses & heavy binary assets
+extracted-courses/
+*.mp4
+*.png
+*.jpg
+*.jpeg
+*.zip
+
+# OS artifacts
+.DS_Store
