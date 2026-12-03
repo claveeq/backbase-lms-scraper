@@ -3,9 +3,8 @@
 Full orchestrator for discovering and scraping Backbase Docebo LMS Learning Plans & Courses.
 Applies human-like pacing and anti-ban safeguards.
 
-Self-healing: after extraction it normalises the folder layout (merging any duplicate
-sibling folders created by older, inconsistent slug rules), deletes folders that ended
-up with zero scraped lessons, and rebuilds the master README index.
+Self-healing: relocates cross-plan duplicate modules into shared/, removes folders that
+ended up with zero scraped lessons, normalises the layout and rebuilds the README index.
 """
 
 import argparse
@@ -21,18 +20,21 @@ import urllib.request
 
 SCRAPER_SCRIPT = os.path.join(os.path.dirname(__file__), 'scrape_rise_course.py')
 
+try:
+    from shared_store import (SHARED_DIRNAME, module_slug, package_key,
+                              read_meta, link_dir, relocate_all, is_link)
+    _HAVE_SHARED = True
+except Exception:  # pragma: no cover
+    _HAVE_SHARED = False
+
 
 def sanitize(name):
-    """Canonical folder slug: lowercase, any run of non-alphanumeric -> '_'.
-
-    NOTE: keep this identical to normalize_layout.slugify(). Divergent slug rules
-    across scripts are what produced duplicate sibling folders such as
-    ``01_product_basics_-_banking_products`` and ``01_product_basics___banking_products``.
-    """
+    """Canonical folder slug: lowercase, any run of non-alphanumeric -> '_'."""
     return re.sub(r'[^a-z0-9]+', '_', str(name).lower()).strip('_') or 'untitled'
 
 
-def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
+def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False,
+                      link_mode='auto', use_shared=True):
     os.makedirs(out_dir, exist_ok=True)
     headers = {
         'accept': 'application/json, text/plain, */*',
@@ -115,7 +117,10 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
 
                 course_entry["packages"].append({
                     "title": lo_title,
-                    "scormcontent_url": scormcontent_url
+                    "scormcontent_url": scormcontent_url,
+                    "id_org": id_org,
+                    "id_resource": id_resource,
+                    "package_key": package_key(scormcontent_url) if _HAVE_SHARED else None,
                 })
                 print(f"    -> Discovered package: {lo_title}")
 
@@ -145,18 +150,42 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
             scorm_url = pkg.get('scormcontent_url')
             target_out = os.path.join(course_dir, f"{p_idx+1:02d}_{sanitize(p_title)}") if len(packages) > 1 else course_dir
 
+            # If this exact package already lives in shared/, link it and skip the fetch
+            if _HAVE_SHARED:
+                shared_candidate = os.path.join(out_dir, SHARED_DIRNAME, module_slug(p_title))
+                want_key = pkg.get('package_key')
+                if os.path.isdir(shared_candidate) and not is_link(shared_candidate):
+                    have_key = (read_meta(shared_candidate) or {}).get('package_key')
+                    if want_key and have_key == want_key:
+                        os.makedirs(os.path.dirname(target_out), exist_ok=True)
+                        link_dir(shared_candidate, target_out, mode=link_mode)
+                        print(f"    [SHARED] Reused '{p_title}' -> {SHARED_DIRNAME}/"
+                              f"{module_slug(p_title)} (no download)")
+                        ok_count += 1
+                        continue
+
             cmd = [sys.executable, SCRAPER_SCRIPT, '--url', scorm_url, '--out-dir', target_out]
             if skip_videos:
                 cmd.append('--no-videos')
+            if _HAVE_SHARED:
+                for k, v in (
+                    ('package_key', pkg.get('package_key')),
+                    ('id_org', pkg.get('id_org')),
+                    ('id_resource', pkg.get('id_resource')),
+                    ('course_id', course.get('course_id')),
+                    ('course_name', c_name),
+                ):
+                    if v is not None:
+                        cmd += ['--meta', f"{k}={v}"]
 
             try:
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
-                print(f"    [OK] Scraped '{p_title}' -> {os.path.basename(target_out)}")
+                res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+                print(f"    OK Scraped '{p_title}' -> {os.path.basename(target_out)}")
                 ok_count += 1
             except subprocess.CalledProcessError as e:
                 fail_count += 1
                 err = (e.stderr or '').strip().splitlines()
-                print(f"    [FAIL] '{p_title}': {err[-1] if err else 'unknown error'}")
+                print(f"    FAIL '{p_title}': {err[-1] if err else 'unknown error'}")
                 if os.path.isdir(target_out) and not any(
                     f.endswith('.md') for f in os.listdir(target_out)
                 ):
@@ -166,7 +195,7 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
     for c_idx, course in enumerate(manifest):
         clean_course_folder = f"{c_idx+1:02d}_{sanitize(course.get('name', 'untitled'))}"
         course_dir = os.path.join(out_dir, clean_course_folder)
-        if os.path.isdir(course_dir) and not any(
+        if os.path.isdir(course_dir) and not is_link(course_dir) and not any(
             f.endswith('.md') for _, _, fs in os.walk(course_dir) for f in fs
         ):
             shutil.rmtree(course_dir, ignore_errors=True)
@@ -174,8 +203,17 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
 
     print(f"\nExtraction complete! Success: {ok_count}, Failed: {fail_count}")
 
-    # Auto-heal folder layout: merge any duplicate sibling folders that earlier,
-    # inconsistent slug rules may have produced, then rebuild the index.
+    # 1) Relocate modules shared across learning paths
+    if _HAVE_SHARED and use_shared:
+        try:
+            moved = relocate_all(out_dir, dry_run=False, link_mode=link_mode, verbose=False)
+            if moved:
+                print(f"[SHARED] Relocated {len(moved)} module group(s) into "
+                      f"{SHARED_DIRNAME}/ (see {SHARED_DIRNAME}/.registry.json)")
+        except Exception as e:
+            print(f"[SHARED] skipped: {e}")
+
+    # 2) Auto-heal folder layout, then rebuild the index
     try:
         import json as _json
         import tempfile
@@ -201,6 +239,11 @@ if __name__ == '__main__':
     parser.add_argument('--lp-id', type=int, required=True, help="Learning Plan ID (e.g. 134)")
     parser.add_argument('--out-dir', required=True, help="Target output directory")
     parser.add_argument('--no-videos', action='store_true', help="Skip downloading HD MP4 videos")
+    parser.add_argument('--link-mode', default='auto', choices=['auto', 'symlink', 'junction', 'copy'],
+                        help="How to link modules that live in shared/ (default: auto)")
+    parser.add_argument('--no-shared', action='store_true',
+                        help="Disable the shared/ module pool (each plan keeps its own copy)")
     args = parser.parse_args()
 
-    run_orchestration(args.token, args.session, args.lp_id, args.out_dir, args.no_videos)
+    run_orchestration(args.token, args.session, args.lp_id, args.out_dir, args.no_videos,
+                      link_mode=args.link_mode, use_shared=not args.no_shared)
