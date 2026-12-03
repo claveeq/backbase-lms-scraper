@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""
+Full orchestrator for discovering and scraping Backbase Docebo LMS Learning Plans & Courses.
+Applies human-like pacing and anti-ban safeguards.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+SCRAPER_SCRIPT = os.path.join(os.path.dirname(__file__), 'scrape_rise_course.py')
+
+def sanitize(name):
+    name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name.lower())
+    return re.sub(r'_+', '_', name).strip('_')
+
+def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
+    os.makedirs(out_dir, exist_ok=True)
+    headers = {
+        'accept': 'application/json, text/plain, */*',
+        'authorization': f'Bearer {token}',
+        'cookie': f'docebo_session={session_id}; hydra_access_token={token}',
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
+    }
+
+    lp_url = f"https://learn.backbase.com/learn/v1/learning-plans/{lp_id}?get_courses_instructors=1"
+    print(f"Fetching Learning Plan {lp_id} details...")
+    req = urllib.request.Request(lp_url, headers=headers)
+    with urllib.request.urlopen(req) as resp:
+        lp_data = json.loads(resp.read().decode('utf-8')).get('data', {})
+
+    lp_name = lp_data.get('name', f'learning_plan_{lp_id}')
+    courses = lp_data.get('courses', [])
+    print(f"Discovered Learning Plan: '{lp_name}' with {len(courses)} courses.")
+
+    manifest = []
+
+    for idx, c in enumerate(courses):
+        course_id = c.get('idCourse')
+        course_name = c.get('name')
+        course_code = c.get('code', '')
+        print(f"\n[{idx+1}/{len(courses)}] Resolving Course {course_id} ({course_code} - {course_name})...")
+
+        los_url = f"https://learn.backbase.com/learn/v1/courses/{course_id}/los"
+        try:
+            req_los = urllib.request.Request(los_url, headers=headers)
+            with urllib.request.urlopen(req_los) as resp_los:
+                los_data = json.loads(resp_los.read().decode('utf-8'))
+            
+            items = los_data.get('data', {}).get('items', [])
+            scorm_items = [it for it in items if it.get('object_type') == 'scormorg']
+
+            course_entry = {
+                "course_id": course_id,
+                "code": course_code,
+                "name": course_name,
+                "packages": []
+            }
+
+            for s in scorm_items:
+                id_org = s.get('id_org')
+                id_resource = s.get('id_resource')
+                lo_title = s.get('title')
+
+                time.sleep(round(random.uniform(1.5, 3.0), 2))
+
+                play_url = f"https://learn.backbase.com/learn/v1/lo/{id_org}:{id_resource}/play?device=desktop&learning_plan_id={lp_id}"
+                req_play = urllib.request.Request(play_url, headers=headers)
+                with urllib.request.urlopen(req_play) as resp_play:
+                    play_resp = json.loads(resp_play.read().decode('utf-8'))
+
+                launch_url_raw = play_resp.get('data', {}).get('launch_params', {}).get('url', '')
+                m_auth = re.search(r'auth_code=([a-zA-Z0-9]+)', launch_url_raw)
+                auth_code = m_auth.group(1) if m_auth else None
+                m_user = re.search(r'id_user=([0-9]+)', launch_url_raw)
+                id_user = m_user.group(1) if m_user else '33396'
+                m_item = re.search(r'id_item=([0-9]+)', launch_raw)
+                id_item = m_item.group(1) if m_item else id_resource
+
+                load_sco_url = (
+                    f"https://learn.backbase.com/lms/index.php?r=scormorg/scormapi/LoadRemoteSco"
+                    f"&id_reference={id_org}"
+                    f"&id_user={id_user}"
+                    f"&id_resource={id_resource}"
+                    f"&id_item={id_item}"
+                    f"&auth_code={auth_code}"
+                    f"&as_json=1"
+                    f"&context=lms"
+                )
+
+                req_sco = urllib.request.Request(load_sco_url, headers=headers)
+                with urllib.request.urlopen(req_sco) as resp_sco:
+                    sco_resp = json.loads(resp_sco.read().decode('utf-8'))
+
+                cdn_launch = sco_resp.get('launch_url', '')
+                scormcontent_url = cdn_launch.rsplit('/', 2)[0] + '/scormcontent/index.html'
+
+                course_entry["packages"].append({
+                    "title": lo_title,
+                    "scormcontent_url": scormcontent_url
+                })
+                print(f"    -> Discovered package: {lo_title}")
+
+            manifest.append(course_entry)
+
+        except Exception as e:
+            print(f"  [ERROR] Failed resolving course {course_id}: {e}")
+
+        time.sleep(round(random.uniform(2.0, 4.0), 2))
+
+    print(f"\n==================================================")
+    print(f"Starting Content Extraction ({len(manifest)} courses)")
+    print(f"==================================================")
+
+    for c_idx, course in enumerate(manifest):
+        c_name = course.get('name', 'untitled')
+        packages = course.get('packages', [])
+        clean_course_folder = f"{c_idx+1:02d}_{sanitize(c_name)}"
+        course_dir = os.path.join(out_dir, clean_course_folder)
+
+        print(f"\n[{c_idx+1}/{len(manifest)}] Scraping: {c_name}")
+        for p_idx, pkg in enumerate(packages):
+            p_title = pkg.get('title', 'module')
+            scorm_url = pkg.get('scormcontent_url')
+            target_out = os.path.join(course_dir, f"{p_idx+1:02d}_{sanitize(p_title)}") if len(packages) > 1 else course_dir
+
+            cmd = [sys.executable, SCRAPER_SCRIPT, '--url', scorm_url, '--out-dir', target_out]
+            if skip_videos:
+                cmd.append('--no-videos')
+            
+            try:
+                res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+                print(f"    ✓ Scraped '{p_title}' -> {os.path.basename(target_out)}")
+            except subprocess.CalledProcessError as e:
+                print(f"    ✗ Error scraping '{p_title}': {e.stderr[:200]}")
+
+    print("\nExtraction complete!")
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="Orchestrator to discover and scrape a Backbase Learning Plan.")
+    parser.add_argument('--token', required=True, help="Bearer token from Authorization header")
+    parser.add_argument('--session', required=True, help="docebo_session cookie value")
+    parser.add_argument('--lp-id', type=int, required=True, help="Learning Plan ID (e.g. 134)")
+    parser.add_argument('--out-dir', required=True, help="Target output directory")
+    parser.add_argument('--no-videos', action='store_true', help="Skip downloading HD MP4 videos")
+    args = parser.parse_args()
+
+    run_orchestration(args.token, args.session, args.lp_id, args.out_dir, args.no_videos)
