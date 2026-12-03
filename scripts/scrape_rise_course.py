@@ -4,7 +4,7 @@ Reusable parser for Articulate Rise SCORM packages hosted on Docebo CDN.
 Handles single-locale (embedded base64), multi-locale (locales/und.js), window.courseData,
 and the new Rise runtime-data.js (__jsonp) payload.
 Converts lessons into well-structured Markdown, downloads diagrams/videos/attachments locally,
-and renders code snippets, interactive accordions, transcripts, and quizzes.
+renders code snippets, and writes a .module.json sidecar used by the shared store.
 """
 
 import argparse
@@ -15,6 +15,13 @@ import os
 import re
 import urllib.request
 import urllib.parse
+
+try:
+    from shared_store import dir_hash as _dir_hash, write_meta as _write_meta, META_NAME
+    _HAVE_STORE = True
+except Exception:  # pragma: no cover - script still works without the store
+    _HAVE_STORE = False
+    META_NAME = '.module.json'
 
 
 def clean_html(raw_html):
@@ -155,7 +162,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
             for sub in sub_items:
                 media = sub.get('media', {})
 
-                # --- Form 0: inline code snippet (variant="code") ---------------
+                # Form 0: inline code snippet (variant="code")
                 if sub.get('code'):
                     lang = sub.get('language') or ''
                     lines.append("")
@@ -167,12 +174,12 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
                     lines.append("")
                     continue
 
-                # --- Form A1: downloadable attachment (variant="attachment") -----
+                # Form A1: downloadable attachment (variant="attachment")
                 att = media.get('attachment') or {}
                 if att.get('key'):
                     att_name = att.get('key') or att.get('originalUrl') or 'attachment'
                     lines.append("")
-                    lines.append(f"📎 **Attachment:** `{att_name}`")
+                    lines.append(f"\U0001F4CE **Attachment:** `{att_name}`")
                     if att.get('size'):
                         lines.append(f"*Size: {att['size'] / (1024 * 1024):.2f} MB*")
                     if att_out_dir:
@@ -186,8 +193,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
                     lines.append("")
                     continue
 
-                # --- Form A2: Rise-hosted native video (media.video) -------------
-                # e.g. Entitlements 101: the MP4 lives at <scormcontent>/assets/<key>.
+                # Form A2: Rise-hosted native video (media.video)
                 native = media.get('video') or media.get('audio') or {}
                 if native.get('key'):
                     v_title = (native.get('title') or sub.get('title')
@@ -196,7 +202,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
                     duration = native.get('duration') or 0
 
                     lines.append(f"\n---")
-                    lines.append(f"### 🎥 Video: {v_title}")
+                    lines.append(f"### \U0001F3A5 Video: {v_title}")
                     if duration:
                         lines.append(f"*{int(duration) // 60}m {int(duration) % 60}s*")
 
@@ -213,17 +219,15 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
                         if download_asset(media_url, local_vid_path):
                             size_mb = os.path.getsize(local_vid_path) / (1024 * 1024)
                             print(f"    [SUCCESS] Video downloaded ({size_mb:.2f} MB)")
-                            lines.append(f"- **Local Video File:** [▶️ Play Local MP4]({rel_vid_path})")
+                            lines.append(f"- **Local Video File:** [\u25B6\uFE0F Play Local MP4]({rel_vid_path})")
                         lines.append(f"- **Online Source:** [Direct MP4]({media_url})")
 
                     lines.append(f"---\n")
                     continue
 
-                # --- Form B: third-party embed (Wistia / Vimeo / Embedly) --------
+                # Form B: third-party embed (Wistia / Vimeo / Embedly)
                 embed = media.get('embed', {})
                 if not embed:
-                    # Block carries no media at all - skip instead of emitting an
-                    # empty "Video Presentation" heading.
                     continue
 
                 v_title = embed.get('title', 'Video Presentation')
@@ -234,7 +238,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
                 wistia_id = m_id.group(1) if m_id else None
 
                 lines.append(f"\n---")
-                lines.append(f"### 🎥 Video: {v_title}")
+                lines.append(f"### \U0001F3A5 Video: {v_title}")
                 if v_desc:
                     lines.append(f"*{v_desc}*")
 
@@ -247,7 +251,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
                     rel_vid_path = os.path.join(vid_rel_dir, vid_filename)
 
                     if resolve_and_download_wistia(wistia_id, local_vid_path):
-                        lines.append(f"- **Local Video File:** [▶️ Play Local MP4]({rel_vid_path})")
+                        lines.append(f"- **Local Video File:** [\u25B6\uFE0F Play Local MP4]({rel_vid_path})")
                     lines.append(f"- **Online Source:** [Watch on Wistia](https://fast.wistia.net/embed/iframe/{wistia_id})")
                 elif v_url:
                     lines.append(f"- **Video Source:** [{v_title}]({v_url})")
@@ -266,17 +270,17 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
 
                 if 'transcript' in title_str.lower():
                     lines.append(f"\n<details>")
-                    lines.append(f"<summary><strong>📜 {title_str}</strong> (Click to expand)</summary>\n")
+                    lines.append(f"<summary><strong>\U0001F4DC {title_str}</strong> (Click to expand)</summary>\n")
                     lines.append(content_str)
                     lines.append(f"\n</details>\n")
                 else:
-                    lines.append(f"\n#### 💡 {title_str}")
+                    lines.append(f"\n#### \U0001F4A1 {title_str}")
                     if content_str:
                         lines.append(f"{content_str}\n")
 
         elif itype in ['MULTIPLE_CHOICE', 'MULTIPLE_RESPONSE']:
             q_title = clean_html(it.get('title', 'Question'))
-            lines.append(f"\n### ❓ {q_title}\n")
+            lines.append(f"\n### \u2753 {q_title}\n")
 
             correct_set = set()
             if itype == 'MULTIPLE_RESPONSE':
@@ -308,19 +312,19 @@ def fetch_rise_course_data(index_url):
     with urllib.request.urlopen(req) as resp:
         raw_html = resp.read().decode('utf-8', errors='ignore')
 
-    # Variant 1 (legacy): inline deserialize("<base64>") in index.html
+    # Variant 1 (legacy)
     m = re.search(r'deserialize\([\"\']([^\"\']+)[\"\']\)', raw_html)
     if m:
         return json.loads(base64.b64decode(m.group(1)).decode('utf-8', errors='ignore'))
 
-    # Variant 2 (classic): window.courseData = "<base64>"
+    # Variant 2 (classic)
     m_win = re.search(r'window\.courseData\s*=\s*[\"\']([^\"\']+)[\"\']', raw_html)
     if m_win:
         return json.loads(base64.b64decode(m_win.group(1)).decode('utf-8', errors='ignore'))
 
     base_scorm = index_url.rsplit('/', 1)[0]
 
-    # Variant 3 (multi-locale): locales/und.js -> __resolveJsonp("course:und", "<base64>")
+    # Variant 3 (multi-locale)
     for loc in ['locales/und.js', 'locales/en.js']:
         try:
             req_loc = urllib.request.Request(f"{base_scorm}/{loc}", headers={'User-Agent': 'Mozilla/5.0'})
@@ -335,7 +339,7 @@ def fetch_rise_course_data(index_url):
         except Exception:
             continue
 
-    # Variant 4 (new Rise runtime): runtime-data.js -> __jsonp("runtime-data.js", "<base64>")
+    # Variant 4 (new Rise runtime)
     try:
         req_rd = urllib.request.Request(f"{base_scorm}/runtime-data.js", headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req_rd) as resp_rd:
@@ -354,13 +358,10 @@ def fetch_rise_course_data(index_url):
     )
 
 
-def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
+def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True, meta=None):
     base_assets_url = index_url.rsplit('/', 1)[0] + '/assets/'
 
-    # IMPORTANT: Resolve the course payload BEFORE creating any output directories.
-    # Creating the directory first (as earlier versions did) leaves an empty course
-    # folder behind whenever the payload cannot be decoded, which silently produced
-    # empty lesson/video folders in previous batch runs.
+    # IMPORTANT: resolve the payload BEFORE creating directories (no empty folders)
     print(f"Fetching course data from: {index_url}")
     data = fetch_rise_course_data(index_url)
     course = data['course']
@@ -412,6 +413,27 @@ def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
     with open(os.path.join(out_dir, 'README.md'), 'w', encoding='utf-8') as f:
         f.write("\n".join(index_lines) + "\n")
 
+    # Persist module metadata for the shared store
+    try:
+        import datetime
+        meta = dict(meta or {})
+        meta.setdefault('title', course_title)
+        meta['lesson_count'] = len(target_lessons)
+        meta['video_count'] = len([
+            f for f in os.listdir(vid_out_dir) if f.endswith('.mp4')
+        ]) if os.path.isdir(vid_out_dir) else 0
+        meta['attachment_count'] = len(os.listdir(att_out_dir)) if os.path.isdir(att_out_dir) else 0
+        meta['source_url'] = index_url
+        meta['scraped_at'] = datetime.datetime.utcnow().replace(microsecond=0).isoformat() + 'Z'
+        if _HAVE_STORE:
+            meta['content_hash'] = _dir_hash(out_dir)
+            _write_meta(out_dir, meta)
+        else:
+            with open(os.path.join(out_dir, META_NAME), 'w', encoding='utf-8') as _f:
+                json.dump(meta, _f, indent=2, sort_keys=True)
+    except Exception as _e:
+        print(f"    [WARN] could not write {META_NAME}: {_e}")
+
     print(f"\nDone! Scraped {len(target_lessons)} lessons into '{out_dir}'.")
 
 
@@ -421,6 +443,15 @@ if __name__ == '__main__':
     parser.add_argument('--out-dir', required=True, help="Directory to save markdown, images, videos and attachments")
     parser.add_argument('--limit', type=int, default=None, help="Limit number of lessons to scrape")
     parser.add_argument('--no-videos', action='store_true', help="Skip downloading video files")
+    parser.add_argument('--meta', action='append', default=[], metavar='KEY=VALUE',
+                        help="Extra metadata written to .module.json (repeatable)")
     args = parser.parse_args()
 
-    run_scraper(args.url, args.out_dir, args.limit, download_videos=not args.no_videos)
+    meta = {}
+    for item in args.meta:
+        if '=' in item:
+            k, v = item.split('=', 1)
+            meta[k.strip()] = v.strip()
+
+    run_scraper(args.url, args.out_dir, args.limit,
+                download_videos=not args.no_videos, meta=meta)
