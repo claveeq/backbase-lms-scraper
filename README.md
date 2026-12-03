@@ -7,7 +7,7 @@ Official skill and CLI toolkit to extract and archive courses, learning paths/pl
 ## Important Prerequisites & Requirements
 
 ### 1. Account Subscription & Access Level
-- You must log in using an active **licensed paid Backbase / BPI enterprise account**.
+- You must log in using an active **licensed paid Backbase enterprise account**.
 - Your account must have **active subscription access / enrollment** for the specific learning paths you intend to scrape (e.g. Android, Frontend, DevOps, iOS, or Backend learning plans).
 
 ### 2. Browser Environment
