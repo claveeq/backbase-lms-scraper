@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.3.0] - Shared module pool
+
+### Added
+- **`shared/` module pool.** Modules occurring in more than one learning path are stored
+  once in `<archive-root>/shared/` and linked from every plan; no plan links to another plan.
+  Reclaimed **347 MB** (6 duplicated modules) across the two existing archives.
+- **`scripts/shared_store.py`** - identity via the content-addressed Docebo package id +
+  sha256 fingerprint, `--dry-run`, `--verify`, `relocate_all()`, `materialize()`, and a
+  registry at `shared/.registry.json`.
+- **3-tier link layer** - directory symlink -> Windows directory junction (`mklink /J`, no
+  admin required) -> copy, so Windows works without Developer Mode.
+- **`.module.json` sidecar** written per module (title, package_key, content_hash,
+  lesson/video/attachment counts, scraped_at, source_url).
+- **Skip-the-download fast path** - if the package is already in `shared/` with the same
+  `package_key`, the scraper links it and performs no network fetch at all.
+- Orchestrator flags `--link-mode {auto,symlink,junction,copy}` and `--no-shared`.
+- `generate_root_readme.py` badges shared modules with `*↗ shared*` and explains the legend.
+
+### Changed
+- `normalize_layout.py` no longer follows, merges or deletes symlinks.
+
+### Verified
+- 6 module groups relocated; 0 broken links; 0 physically duplicated modules;
+  `video-links == mp4` still holds for every course when following links.
+- `extracted-courses/` 1426 MB -> ~1081 MB; devops plan 347 MB -> 4 KB (all linked).
+
 ## [1.2.1] - Canonical folder slugs + duplicate cleanup
 
 ### Fixed
