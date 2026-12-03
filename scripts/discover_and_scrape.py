@@ -3,8 +3,9 @@
 Full orchestrator for discovering and scraping Backbase Docebo LMS Learning Plans & Courses.
 Applies human-like pacing and anti-ban safeguards.
 
-Self-healing: any course/package folder that ends up with zero scraped .md files is
-removed, so a failed SCORM payload never leaves misleading empty directories behind.
+Self-healing: after extraction it normalises the folder layout (merging any duplicate
+sibling folders created by older, inconsistent slug rules), deletes folders that ended
+up with zero scraped lessons, and rebuilds the master README index.
 """
 
 import argparse
@@ -22,8 +23,13 @@ SCRAPER_SCRIPT = os.path.join(os.path.dirname(__file__), 'scrape_rise_course.py'
 
 
 def sanitize(name):
-    name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name.lower())
-    return re.sub(r'_+', '_', name).strip('_')
+    """Canonical folder slug: lowercase, any run of non-alphanumeric -> '_'.
+
+    NOTE: keep this identical to normalize_layout.slugify(). Divergent slug rules
+    across scripts are what produced duplicate sibling folders such as
+    ``01_product_basics_-_banking_products`` and ``01_product_basics___banking_products``.
+    """
+    return re.sub(r'[^a-z0-9]+', '_', str(name).lower()).strip('_') or 'untitled'
 
 
 def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
@@ -151,15 +157,12 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
                 fail_count += 1
                 err = (e.stderr or '').strip().splitlines()
                 print(f"    [FAIL] '{p_title}': {err[-1] if err else 'unknown error'}")
-                # Never leave an empty folder behind when the SCORM payload cannot
-                # be decoded (e.g. a future Articulate Rise runtime variant).
                 if os.path.isdir(target_out) and not any(
                     f.endswith('.md') for f in os.listdir(target_out)
                 ):
                     shutil.rmtree(target_out, ignore_errors=True)
                     print(f"    [CLEANUP] Removed empty folder: {target_out}")
 
-    # Final sweep: drop any course folder that has zero scraped lessons
     for c_idx, course in enumerate(manifest):
         clean_course_folder = f"{c_idx+1:02d}_{sanitize(course.get('name', 'untitled'))}"
         course_dir = os.path.join(out_dir, clean_course_folder)
@@ -170,8 +173,25 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
             print(f"[CLEANUP] Removed empty course folder: {course_dir}")
 
     print(f"\nExtraction complete! Success: {ok_count}, Failed: {fail_count}")
-    if fail_count:
-        print("Re-run the failed packages with a fresh SCORM URL (auth_code expires).")
+
+    # Auto-heal folder layout: merge any duplicate sibling folders that earlier,
+    # inconsistent slug rules may have produced, then rebuild the index.
+    try:
+        import json as _json
+        import tempfile
+        from normalize_layout import normalize
+        from generate_root_readme import build as build_readme
+
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as tf:
+            _json.dump(manifest, tf)
+            tmp_manifest = tf.name
+        merged = normalize(out_dir, tmp_manifest, verbose=False)
+        if merged:
+            print(f"[NORMALIZE] Merged {len(merged)} duplicate folder(s).")
+        build_readme(out_dir, tmp_manifest)
+        os.unlink(tmp_manifest)
+    except Exception as e:
+        print(f"[NORMALIZE] skipped: {e}")
 
 
 if __name__ == '__main__':
