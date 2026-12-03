@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
 Reusable parser for Articulate Rise SCORM packages hosted on Docebo CDN.
+Handles single-locale (embedded base64), multi-locale (locales/und.js), window.courseData,
+and the new Rise runtime-data.js (__jsonp) payload.
 Converts lessons into well-structured Markdown, downloads media/diagrams and HD videos locally,
 and formats interactive accordions, video embeds, transcripts, and quizzes.
 """
@@ -13,6 +15,7 @@ import os
 import re
 import urllib.request
 import urllib.parse
+
 
 def clean_html(raw_html):
     if not raw_html:
@@ -35,6 +38,7 @@ def clean_html(raw_html):
     txt = re.sub(r'\n{3,}', '\n\n', txt)
     return txt.strip()
 
+
 def download_asset(url, dest_path):
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
@@ -51,6 +55,7 @@ def download_asset(url, dest_path):
         print(f"    [WARN] Failed to download asset {url}: {e}")
         return False
 
+
 def resolve_and_download_wistia(wistia_id, dest_path):
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
@@ -64,7 +69,7 @@ def resolve_and_download_wistia(wistia_id, dest_path):
         })
         with urllib.request.urlopen(req) as resp:
             data = json.loads(resp.read().decode('utf-8'))
-        
+
         assets = data.get('media', {}).get('assets', [])
         video_url = None
         for pref in ['hd_mp4_video', 'md_mp4_video', 'mp4_video', 'original', 'iphone_video']:
@@ -72,7 +77,7 @@ def resolve_and_download_wistia(wistia_id, dest_path):
             if match:
                 video_url = match[0].get('url')
                 break
-        
+
         if not video_url and assets:
             video_url = assets[0].get('url')
 
@@ -91,19 +96,18 @@ def resolve_and_download_wistia(wistia_id, dest_path):
         print(f"    [WARN] Failed to download Wistia video {wistia_id}: {e}")
         return False
 
+
 def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir, vid_out_dir, vid_rel_dir, download_videos=True):
     lines = []
     lesson_title = lesson.get('title', 'Untitled Lesson').strip()
     lines.append(f"# {course_title}")
     lines.append(f"## {lesson_title}\n")
-    
+
     img_counter = 0
     vid_counter = 0
 
-    items = lesson.get('items', [])
-    for it in items:
+    for it in lesson.get('items', []):
         itype = it.get('type')
-        family = it.get('family', '')
         sub_items = it.get('items', [])
 
         if itype == 'text':
@@ -124,8 +128,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
 
         elif itype == 'image':
             for sub in sub_items:
-                media = sub.get('media', {})
-                img = media.get('image', {})
+                img = sub.get('media', {}).get('image', {})
                 crushed = img.get('crushedKey', '')
                 orig_url = img.get('originalUrl', '')
                 alt = img.get('alt', '') or orig_url or 'Illustration'
@@ -149,13 +152,15 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
 
         elif itype == 'multimedia':
             for sub in sub_items:
-                media = sub.get('media', {})
-                embed = media.get('embed', {})
+                embed = sub.get('media', {}).get('embed', {})
                 v_title = embed.get('title', 'Video Presentation')
                 v_desc = embed.get('description', '')
                 v_url = embed.get('originalUrl', '') or embed.get('src', '')
-                
-                m_id = re.search(r'wistia\.(?:net|com)/(?:embed/iframe|medias)/([a-zA-Z0-9]+)', (embed.get('src', '') + ' ' + embed.get('originalUrl', '')))
+
+                m_id = re.search(
+                    r'wistia\.(?:net|com)/(?:embed/iframe|medias)/([a-zA-Z0-9]+)',
+                    embed.get('src', '') + ' ' + embed.get('originalUrl', '')
+                )
                 wistia_id = m_id.group(1) if m_id else None
 
                 lines.append(f"\n---")
@@ -171,8 +176,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
                     local_vid_path = os.path.join(vid_out_dir, vid_filename)
                     rel_vid_path = os.path.join(vid_rel_dir, vid_filename)
 
-                    success = resolve_and_download_wistia(wistia_id, local_vid_path)
-                    if success:
+                    if resolve_and_download_wistia(wistia_id, local_vid_path):
                         lines.append(f"- **Local Video File:** [▶️ Play Local MP4]({rel_vid_path})")
                     lines.append(f"- **Online Source:** [Watch on Wistia](https://fast.wistia.net/embed/iframe/{wistia_id})")
                 elif v_url:
@@ -203,7 +207,7 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
         elif itype in ['MULTIPLE_CHOICE', 'MULTIPLE_RESPONSE']:
             q_title = clean_html(it.get('title', 'Question'))
             lines.append(f"\n### ❓ {q_title}\n")
-            
+
             correct_set = set()
             if itype == 'MULTIPLE_RESPONSE':
                 raw_corrects = it.get('corrects', [])
@@ -216,61 +220,77 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
 
             for ans in it.get('answers', []):
                 ans_title = clean_html(ans.get('title', ''))
-                ans_id = ans.get('id')
-                is_correct = (ans_id in correct_set)
+                is_correct = ans.get('id') in correct_set
                 marker = "[x]" if is_correct else "[ ]"
                 status = " **(Correct Answer)**" if is_correct else ""
                 lines.append(f"- {marker} {ans_title}{status}")
+
             feedback = clean_html(it.get('feedback', ''))
             if feedback:
                 lines.append(f"\n> **Explanation:** {feedback}\n")
 
     return "\n".join(lines)
 
+
 def fetch_rise_course_data(index_url):
+    """Resolve the base64-encoded course payload from any known Rise packaging variant."""
     req = urllib.request.Request(index_url, headers={'User-Agent': 'Mozilla/5.0'})
     with urllib.request.urlopen(req) as resp:
         raw_html = resp.read().decode('utf-8', errors='ignore')
 
-    # Strategy 1: Check inline deserialize in index.html
+    # Variant 1 (legacy): inline deserialize("<base64>") in index.html
     m = re.search(r'deserialize\([\"\']([^\"\']+)[\"\']\)', raw_html)
     if m:
-        b64_str = m.group(1)
-        return json.loads(base64.b64decode(b64_str).decode('utf-8', errors='ignore'))
+        return json.loads(base64.b64decode(m.group(1)).decode('utf-8', errors='ignore'))
 
-    # Strategy 1b: Check window.courseData assignment
+    # Variant 2 (classic): window.courseData = "<base64>"
     m_win = re.search(r'window\.courseData\s*=\s*[\"\']([^\"\']+)[\"\']', raw_html)
     if m_win:
-        b64_str = m_win.group(1)
-        return json.loads(base64.b64decode(b64_str).decode('utf-8', errors='ignore'))
+        return json.loads(base64.b64decode(m_win.group(1)).decode('utf-8', errors='ignore'))
 
-    # Strategy 2: Check locales/und.js or locales/en.js
     base_scorm = index_url.rsplit('/', 1)[0]
+
+    # Variant 3 (multi-locale): locales/und.js -> __resolveJsonp("course:und", "<base64>")
     for loc in ['locales/und.js', 'locales/en.js']:
-        loc_url = f"{base_scorm}/{loc}"
         try:
-            req_loc = urllib.request.Request(loc_url, headers={'User-Agent': 'Mozilla/5.0'})
+            req_loc = urllib.request.Request(f"{base_scorm}/{loc}", headers={'User-Agent': 'Mozilla/5.0'})
             with urllib.request.urlopen(req_loc) as resp_loc:
                 loc_js = resp_loc.read().decode('utf-8', errors='ignore')
-            m_loc = re.search(r'__resolveJsonp\([\"\x27]course:[a-zA-Z0-9_\-]+[\"\x27],\s*[\"\x27]([^\x22\x27]+)[\"\x27]\)', loc_js)
+            m_loc = re.search(
+                r'__resolveJsonp\([\"\x27]course:[a-zA-Z0-9_\-]+[\"\x27],\s*[\"\x27]([^\x22\x27]+)[\"\x27]\)',
+                loc_js
+            )
             if m_loc:
-                b64_str = m_loc.group(1)
-                return json.loads(base64.b64decode(b64_str).decode('utf-8', errors='ignore'))
+                return json.loads(base64.b64decode(m_loc.group(1)).decode('utf-8', errors='ignore'))
         except Exception:
             continue
 
-    raise ValueError(f"Could not locate serialized courseData in {index_url} or its locale bundles.")
+    # Variant 4 (new Rise runtime): runtime-data.js -> __jsonp("runtime-data.js", "<base64>")
+    try:
+        req_rd = urllib.request.Request(f"{base_scorm}/runtime-data.js", headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req_rd) as resp_rd:
+            rd_text = resp_rd.read().decode('utf-8', errors='ignore')
+        m_rd = re.search(
+            r'__jsonp\([\"\x27]runtime-data\.js[\"\x27],\s*[\"\x27]([^\x22\x27]+)[\"\x27]\)',
+            rd_text
+        )
+        if m_rd:
+            return json.loads(base64.b64decode(m_rd.group(1)).decode('utf-8', errors='ignore'))
+    except Exception:
+        pass
+
+    raise ValueError(
+        f"Could not locate serialized courseData in {index_url} or its locale/runtime bundles."
+    )
+
 
 def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
-    os.makedirs(out_dir, exist_ok=True)
-    img_out_dir = os.path.join(out_dir, 'images')
-    os.makedirs(img_out_dir, exist_ok=True)
-    vid_out_dir = os.path.join(out_dir, 'videos')
-    if download_videos:
-        os.makedirs(vid_out_dir, exist_ok=True)
-
     base_assets_url = index_url.rsplit('/', 1)[0] + '/assets/'
 
+    # IMPORTANT: Resolve the course payload BEFORE creating any output directories.
+    # Creating the directory first (as earlier versions did) leaves an empty course
+    # folder behind whenever the payload cannot be decoded, which silently produced
+    # empty lesson/video folders in previous batch runs.
     print(f"Fetching course data from: {index_url}")
     data = fetch_rise_course_data(index_url)
     course = data['course']
@@ -278,15 +298,22 @@ def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
 
     lessons = course.get('lessons', [])
     total_lessons = len(lessons)
+    if total_lessons == 0:
+        raise ValueError(f"Course '{course_title}' has 0 lessons - refusing to create empty folders.")
+
+    img_out_dir = os.path.join(out_dir, 'images')
+    vid_out_dir = os.path.join(out_dir, 'videos')
+    os.makedirs(img_out_dir, exist_ok=True)
+    if download_videos:
+        os.makedirs(vid_out_dir, exist_ok=True)
+
     print(f"Found course: '{course_title}' with {total_lessons} lessons.")
 
     target_lessons = lessons[:lesson_limit] if lesson_limit else lessons
-
     index_lines = [f"# {course_title}\n", "## Table of Contents\n"]
 
     for idx, l in enumerate(target_lessons):
         lesson_title = l.get('title', f'Lesson {idx+1}').strip()
-        
         clean_name = re.sub(r'^[0-9]+[\.\s\-]+', '', lesson_title)
         safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', clean_name.lower()).strip('_')
         filename = f"{idx+1:02d}_{safe_name}.md"
@@ -313,6 +340,7 @@ def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
         f.write("\n".join(index_lines) + "\n")
 
     print(f"\nDone! Scraped {len(target_lessons)} lessons into '{out_dir}'.")
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Scrape Articulate Rise course from Docebo SCORM.")
