@@ -2,6 +2,9 @@
 """
 Full orchestrator for discovering and scraping Backbase Docebo LMS Learning Plans & Courses.
 Applies human-like pacing and anti-ban safeguards.
+
+Self-healing: any course/package folder that ends up with zero scraped .md files is
+removed, so a failed SCORM payload never leaves misleading empty directories behind.
 """
 
 import argparse
@@ -9,6 +12,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -16,9 +20,11 @@ import urllib.request
 
 SCRAPER_SCRIPT = os.path.join(os.path.dirname(__file__), 'scrape_rise_course.py')
 
+
 def sanitize(name):
     name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name.lower())
     return re.sub(r'_+', '_', name).strip('_')
+
 
 def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
     os.makedirs(out_dir, exist_ok=True)
@@ -52,7 +58,7 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
             req_los = urllib.request.Request(los_url, headers=headers)
             with urllib.request.urlopen(req_los) as resp_los:
                 los_data = json.loads(resp_los.read().decode('utf-8'))
-            
+
             items = los_data.get('data', {}).get('items', [])
             scorm_items = [it for it in items if it.get('object_type') == 'scormorg']
 
@@ -80,7 +86,7 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
                 auth_code = m_auth.group(1) if m_auth else None
                 m_user = re.search(r'id_user=([0-9]+)', launch_url_raw)
                 id_user = m_user.group(1) if m_user else '33396'
-                m_item = re.search(r'id_item=([0-9]+)', launch_raw)
+                m_item = re.search(r'id_item=([0-9]+)', launch_url_raw)
                 id_item = m_item.group(1) if m_item else id_resource
 
                 load_sco_url = (
@@ -118,6 +124,9 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
     print(f"Starting Content Extraction ({len(manifest)} courses)")
     print(f"==================================================")
 
+    ok_count = 0
+    fail_count = 0
+
     for c_idx, course in enumerate(manifest):
         c_name = course.get('name', 'untitled')
         packages = course.get('packages', [])
@@ -133,14 +142,37 @@ def run_orchestration(token, session_id, lp_id, out_dir, skip_videos=False):
             cmd = [sys.executable, SCRAPER_SCRIPT, '--url', scorm_url, '--out-dir', target_out]
             if skip_videos:
                 cmd.append('--no-videos')
-            
-            try:
-                res = subprocess.run(cmd, check=True, capture_output=True, text=True)
-                print(f"    ✓ Scraped '{p_title}' -> {os.path.basename(target_out)}")
-            except subprocess.CalledProcessError as e:
-                print(f"    ✗ Error scraping '{p_title}': {e.stderr[:200]}")
 
-    print("\nExtraction complete!")
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+                print(f"    [OK] Scraped '{p_title}' -> {os.path.basename(target_out)}")
+                ok_count += 1
+            except subprocess.CalledProcessError as e:
+                fail_count += 1
+                err = (e.stderr or '').strip().splitlines()
+                print(f"    [FAIL] '{p_title}': {err[-1] if err else 'unknown error'}")
+                # Never leave an empty folder behind when the SCORM payload cannot
+                # be decoded (e.g. a future Articulate Rise runtime variant).
+                if os.path.isdir(target_out) and not any(
+                    f.endswith('.md') for f in os.listdir(target_out)
+                ):
+                    shutil.rmtree(target_out, ignore_errors=True)
+                    print(f"    [CLEANUP] Removed empty folder: {target_out}")
+
+    # Final sweep: drop any course folder that has zero scraped lessons
+    for c_idx, course in enumerate(manifest):
+        clean_course_folder = f"{c_idx+1:02d}_{sanitize(course.get('name', 'untitled'))}"
+        course_dir = os.path.join(out_dir, clean_course_folder)
+        if os.path.isdir(course_dir) and not any(
+            f.endswith('.md') for _, _, fs in os.walk(course_dir) for f in fs
+        ):
+            shutil.rmtree(course_dir, ignore_errors=True)
+            print(f"[CLEANUP] Removed empty course folder: {course_dir}")
+
+    print(f"\nExtraction complete! Success: {ok_count}, Failed: {fail_count}")
+    if fail_count:
+        print("Re-run the failed packages with a fresh SCORM URL (auth_code expires).")
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Orchestrator to discover and scrape a Backbase Learning Plan.")
