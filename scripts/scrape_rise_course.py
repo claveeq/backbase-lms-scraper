@@ -3,8 +3,8 @@
 Reusable parser for Articulate Rise SCORM packages hosted on Docebo CDN.
 Handles single-locale (embedded base64), multi-locale (locales/und.js), window.courseData,
 and the new Rise runtime-data.js (__jsonp) payload.
-Converts lessons into well-structured Markdown, downloads media/diagrams and HD videos locally,
-and formats interactive accordions, video embeds, transcripts, and quizzes.
+Converts lessons into well-structured Markdown, downloads diagrams/videos/attachments locally,
+and renders code snippets, interactive accordions, transcripts, and quizzes.
 """
 
 import argparse
@@ -97,7 +97,8 @@ def resolve_and_download_wistia(wistia_id, dest_path):
         return False
 
 
-def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir, vid_out_dir, vid_rel_dir, download_videos=True):
+def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir, vid_out_dir, vid_rel_dir,
+                 download_videos=True, att_out_dir=None, att_rel_dir='./attachments'):
     lines = []
     lesson_title = lesson.get('title', 'Untitled Lesson').strip()
     lines.append(f"# {course_title}")
@@ -152,15 +153,84 @@ def parse_lesson(lesson, course_title, base_assets_url, img_out_dir, img_rel_dir
 
         elif itype == 'multimedia':
             for sub in sub_items:
-                embed = sub.get('media', {}).get('embed', {})
+                media = sub.get('media', {})
+
+                # --- Form 0: inline code snippet (variant="code") ---------------
+                if sub.get('code'):
+                    lang = sub.get('language') or ''
+                    lines.append("")
+                    lines.append("```" + lang)
+                    lines.append(sub['code'].rstrip())
+                    lines.append("```")
+                    if sub.get('caption'):
+                        lines.append(f"*{clean_html(sub['caption'])}*")
+                    lines.append("")
+                    continue
+
+                # --- Form A1: downloadable attachment (variant="attachment") -----
+                att = media.get('attachment') or {}
+                if att.get('key'):
+                    att_name = att.get('key') or att.get('originalUrl') or 'attachment'
+                    lines.append("")
+                    lines.append(f"📎 **Attachment:** `{att_name}`")
+                    if att.get('size'):
+                        lines.append(f"*Size: {att['size'] / (1024 * 1024):.2f} MB*")
+                    if att_out_dir:
+                        os.makedirs(att_out_dir, exist_ok=True)
+                        safe_att = re.sub(r'[^a-zA-Z0-9._\-]', '_', att_name)
+                        local_att = os.path.join(att_out_dir, safe_att)
+                        media_url = base_assets_url + att['key']
+                        if download_asset(media_url, local_att):
+                            lines.append(f"- **Local File:** [{att_name}]({os.path.join(att_rel_dir, safe_att)})")
+                        lines.append(f"- **Online Source:** [Direct Download]({media_url})")
+                    lines.append("")
+                    continue
+
+                # --- Form A2: Rise-hosted native video (media.video) -------------
+                # e.g. Entitlements 101: the MP4 lives at <scormcontent>/assets/<key>.
+                native = media.get('video') or media.get('audio') or {}
+                if native.get('key'):
+                    v_title = (native.get('title') or sub.get('title')
+                               or sub.get('caption') or 'Video Presentation')
+                    v_title = clean_html(v_title) or 'Video Presentation'
+                    duration = native.get('duration') or 0
+
+                    lines.append(f"\n---")
+                    lines.append(f"### 🎥 Video: {v_title}")
+                    if duration:
+                        lines.append(f"*{int(duration) // 60}m {int(duration) % 60}s*")
+
+                    if download_videos:
+                        vid_counter += 1
+                        ext = os.path.splitext(str(native.get('key', '')))[1] or '.mp4'
+                        safe_vtitle = re.sub(r'[^a-zA-Z0-9_\-]', '_', v_title.lower()).strip('_')[:60] or 'video'
+                        safe_lesstitle = re.sub(r'[^a-zA-Z0-9_\-]', '_', lesson_title[:20].lower()).strip('_')
+                        vid_filename = f"{safe_lesstitle}_{vid_counter}_{safe_vtitle}{ext}"
+                        local_vid_path = os.path.join(vid_out_dir, vid_filename)
+                        rel_vid_path = os.path.join(vid_rel_dir, vid_filename)
+
+                        media_url = base_assets_url + native['key']
+                        if download_asset(media_url, local_vid_path):
+                            size_mb = os.path.getsize(local_vid_path) / (1024 * 1024)
+                            print(f"    [SUCCESS] Video downloaded ({size_mb:.2f} MB)")
+                            lines.append(f"- **Local Video File:** [▶️ Play Local MP4]({rel_vid_path})")
+                        lines.append(f"- **Online Source:** [Direct MP4]({media_url})")
+
+                    lines.append(f"---\n")
+                    continue
+
+                # --- Form B: third-party embed (Wistia / Vimeo / Embedly) --------
+                embed = media.get('embed', {})
+                if not embed:
+                    # Block carries no media at all - skip instead of emitting an
+                    # empty "Video Presentation" heading.
+                    continue
+
                 v_title = embed.get('title', 'Video Presentation')
                 v_desc = embed.get('description', '')
                 v_url = embed.get('originalUrl', '') or embed.get('src', '')
 
-                m_id = re.search(
-                    r'wistia\.(?:net|com)/(?:embed/iframe|medias)/([a-zA-Z0-9]+)',
-                    embed.get('src', '') + ' ' + embed.get('originalUrl', '')
-                )
+                m_id = re.search(r'wistia\.(?:net|com)/(?:embed/iframe|medias)/([a-zA-Z0-9]+)', (embed.get('src', '') + ' ' + embed.get('originalUrl', '')))
                 wistia_id = m_id.group(1) if m_id else None
 
                 lines.append(f"\n---")
@@ -303,6 +373,7 @@ def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
 
     img_out_dir = os.path.join(out_dir, 'images')
     vid_out_dir = os.path.join(out_dir, 'videos')
+    att_out_dir = os.path.join(out_dir, 'attachments')
     os.makedirs(img_out_dir, exist_ok=True)
     if download_videos:
         os.makedirs(vid_out_dir, exist_ok=True)
@@ -328,7 +399,9 @@ def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
             img_rel_dir="./images",
             vid_out_dir=vid_out_dir,
             vid_rel_dir="./videos",
-            download_videos=download_videos
+            download_videos=download_videos,
+            att_out_dir=att_out_dir,
+            att_rel_dir="./attachments"
         )
 
         with open(filepath, 'w', encoding='utf-8') as f:
@@ -345,7 +418,7 @@ def run_scraper(index_url, out_dir, lesson_limit=None, download_videos=True):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Scrape Articulate Rise course from Docebo SCORM.")
     parser.add_argument('--url', required=True, help="URL to scormcontent/index.html")
-    parser.add_argument('--out-dir', required=True, help="Directory to save markdown, images, and videos")
+    parser.add_argument('--out-dir', required=True, help="Directory to save markdown, images, videos and attachments")
     parser.add_argument('--limit', type=int, default=None, help="Limit number of lessons to scrape")
     parser.add_argument('--no-videos', action='store_true', help="Skip downloading video files")
     args = parser.parse_args()
