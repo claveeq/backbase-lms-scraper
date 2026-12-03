@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 
+
 def get_tab_data(target_url=None):
     """
     If target_url is provided, searches all open Chrome tabs for that specific URL.
@@ -54,6 +55,7 @@ def get_tab_data(target_url=None):
                     end if
                 end repeat
             end repeat
+            -- Fallback: any learn.backbase.com tab to get token
             repeat with w in windows
                 repeat with t in tabs of w
                     if URL of t contains "learn.backbase.com" then
@@ -74,6 +76,7 @@ def get_tab_data(target_url=None):
                     return execute javascript "{clean_js}"
                 end tell
             else
+                -- Find any open learn.backbase.com tab
                 repeat with w in windows
                     repeat with t in tabs of w
                         if URL of t contains "learn.backbase.com" then
@@ -90,11 +93,12 @@ def get_tab_data(target_url=None):
     res = subprocess.run(['osascript', '-e', apple_script], capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"Chrome AppleScript Error: {res.stderr.strip()}")
-    
+
     out = res.stdout.strip()
     if not out:
         raise RuntimeError("Could not find an open Google Chrome tab with 'learn.backbase.com'.")
     return json.loads(out)
+
 
 if __name__ == '__main__':
     url_arg = sys.argv[1] if len(sys.argv) > 1 else None
